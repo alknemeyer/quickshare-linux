@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=baton
+Comment=Receive texts, images and Wi-Fi details from your phone over Bluetooth
+Exec=baton
+Icon=smartphone-symbolic
+Terminal=false
+Categories=Utility;Network;

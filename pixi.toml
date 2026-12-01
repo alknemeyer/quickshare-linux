@@ -1,0 +1,19 @@
+[workspace]
+authors = ["Alexander Knemeyer <alknemeyer@hey.com>"]
+channels = ["conda-forge"]
+name = "baton"
+platforms = ["linux-64"]
+version = "0.1.0"
+
+[tasks]
+baton = "cargo run --release -q --"
+# Build, then put baton in ~/.local/bin and in the app launcher.
+install = "cargo build --release && install -Dm755 target/release/baton ~/.local/bin/baton && sed \"s|^Exec=.*|Exec=$HOME/.local/bin/baton|\" baton.desktop > ~/.local/share/applications/baton.desktop"
+# Take baton out of ~/.local/bin and the launcher (received files and texts stay in ~/.local/share/baton).
+uninstall = "rm -f ~/.local/bin/baton ~/.local/share/applications/baton.desktop"
+
+[dependencies]
+rust = ">=1.85"
+pkg-config = "*"
+dbus = "*"
+libprotobuf = "*"
