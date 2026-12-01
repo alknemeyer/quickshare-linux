@@ -6,12 +6,12 @@ use futures::StreamExt;
 use rqs_lib::channel::{ChannelAction, ChannelDirection, ChannelMessage};
 use rqs_lib::{RQS, State, Visibility};
 use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
 
 const PORT: u16 = 47_123;
 // Java's UUID.nameUUIDFromBytes("NearbySharing"), and the first 3 bytes of its SHA-256.
 const SERVICE_UUID: &str = "a82efa21-ae5c-3dde-9bbc-f16da7b16c5a";
 const SERVICE_HASH: [u8; 3] = [0xfc, 0x9f, 0x5e];
-const PHONE: bluer::Address = bluer::Address::new([0x04, 0xc8, 0xb0, 0xc4, 0x7c, 0x3e]); // the only device we pair with
 const TABLET: u8 = 2; // Android offers Wi-Fi details only to phones and tablets
 
 fn data_dir() -> PathBuf {
@@ -64,6 +64,19 @@ enum Item {
     Text(String),
 }
 
+/// The phone we accept (address and name): the first one to connect, kept in phone.json.
+type Phone = Arc<Mutex<Option<(bluer::Address, String)>>>;
+
+fn load_phone() -> Phone {
+    let saved: Option<(String, String)> = std::fs::read(data_dir().join("phone.json")).ok().and_then(|b| serde_json::from_slice(&b).ok());
+    Arc::new(Mutex::new(saved.and_then(|(addr, name)| Some((addr.parse().ok()?, name)))))
+}
+
+/// Whether to talk to this device: it's our phone, or we don't have one yet.
+fn allowed(phone: &Phone, device: bluer::Address) -> bool {
+    phone.lock().unwrap().as_ref().is_none_or(|(addr, _)| *addr == device)
+}
+
 fn load_texts() -> Vec<Item> {
     std::fs::read(data_dir().join("texts.json")).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
 }
@@ -71,6 +84,7 @@ fn load_texts() -> Vec<Item> {
 /// The tray icon: received texts (newest first; click to copy), the folder, and Quit.
 struct Tray {
     texts: Vec<Item>,
+    phone: Phone,
     quit: tokio::sync::mpsc::UnboundedSender<()>,
 }
 
@@ -131,6 +145,19 @@ impl ksni::Tray for Tray {
             menu.push(StandardItem { label: "No texts yet".into(), enabled: false, ..Default::default() }.into());
         }
         menu.push(ksni::MenuItem::Separator);
+        let phone = self.phone.lock().unwrap().clone();
+        match phone {
+            Some((_, name)) => {
+                let label = format!("Only receiving from {}", name.replace('_', "__"));
+                let forget = move |t: &mut Self| {
+                    *t.phone.lock().unwrap() = None;
+                    let _ = std::fs::remove_file(data_dir().join("phone.json"));
+                    notify("smartphone-symbolic", &format!("Forgot {name}"), "The next phone to send something will be remembered");
+                };
+                menu.push(item(label, "changes-prevent-symbolic", Box::new(forget)));
+            }
+            None => menu.push(StandardItem { label: "The first phone to send something will be remembered".into(), enabled: false, ..Default::default() }.into()),
+        }
         let open = |_: &mut Self| drop(std::process::Command::new("xdg-open").arg(data_dir()).spawn());
         menu.push(item("Open received files".into(), "folder-symbolic", Box::new(open)));
         menu.push(item("Quit".into(), "application-exit-symbolic", Box::new(|t: &mut Self| { let _ = t.quit.send(()); })));
@@ -234,13 +261,20 @@ async fn serve(session: &bluer::Session, adapter: &bluer::Adapter, alias: &str, 
     };
     let mut requests = session.register_profile(profile).await?;
     // The phone asks for a temporary "just works" pairing first: say yes to it (only) while we're running.
-    let only_phone = |device: bluer::Address| Box::pin(async move { if device == PHONE { Ok(()) } else { Err(bluer::agent::ReqError::Rejected) } });
+    let phone = load_phone();
+    let only_phone = |phone: Phone| {
+        move |device: bluer::Address| {
+            let ok = allowed(&phone, device);
+            Box::pin(async move { if ok { Ok(()) } else { Err(bluer::agent::ReqError::Rejected) } })
+        }
+    };
+    let (p1, p2, p3) = (only_phone(phone.clone()), only_phone(phone.clone()), only_phone(phone.clone()));
     let _agent = session
         .register_agent(bluer::agent::Agent {
             request_default: true,
-            request_confirmation: Some(Box::new(move |r| only_phone(r.device))),
-            request_authorization: Some(Box::new(move |r| only_phone(r.device))),
-            authorize_service: Some(Box::new(move |r| only_phone(r.device))),
+            request_confirmation: Some(Box::new(move |r| p1(r.device))),
+            request_authorization: Some(Box::new(move |r| p2(r.device))),
+            authorize_service: Some(Box::new(move |r| p3(r.device))),
             ..Default::default()
         })
         .await?;
@@ -255,15 +289,26 @@ async fn serve(session: &bluer::Session, adapter: &bluer::Adapter, alias: &str, 
         .await?;
     use ksni::TrayMethods;
     let (quit, mut quit_requested) = tokio::sync::mpsc::unbounded_channel();
-    let tray = Tray { texts: load_texts(), quit }.spawn().await?;
+    let tray = Tray { texts: load_texts(), phone: phone.clone(), quit }.spawn().await?;
     println!("visible as {alias}; files go to ~/.local/share/baton, Ctrl+C or the tray's Quit to stop");
 
     let accept = async {
         while let Some(req) = requests.next().await {
             println!("bluetooth connection from {}", req.device());
-            if req.device() != PHONE {
+            let device = req.device();
+            if !allowed(&phone, device) {
                 req.reject(bluer::rfcomm::ReqError::Rejected);
                 continue;
+            }
+            if phone.lock().unwrap().is_none() {
+                let name = match adapter.device(device) {
+                    Ok(d) => d.alias().await.unwrap_or_else(|_| device.to_string()),
+                    Err(_) => device.to_string(),
+                };
+                let _ = std::fs::write(data_dir().join("phone.json"), serde_json::to_vec(&(device.to_string(), &name)).unwrap());
+                notify("smartphone-symbolic", &format!("Only receiving from {name} from now on"), "Forget it from the tray to use another phone");
+                *phone.lock().unwrap() = Some((device, name));
+                tray.update(|_| {}).await;
             }
             let Ok(mut bt) = req.accept() else { continue };
             tokio::spawn(async move {

@@ -12,7 +12,7 @@ use p256::{EncodedPoint, PublicKey};
 use prost::Message;
 use rand::Rng;
 use sha2::{Digest, Sha256, Sha512};
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::sync::broadcast::{Receiver, Sender};
 
@@ -23,7 +23,12 @@ use crate::hdl::{TextPayloadInfo, TextPayloadType};
 use crate::location_nearby_connections::payload_transfer_frame::{
     payload_header, PacketType, PayloadChunk, PayloadHeader,
 };
-use crate::location_nearby_connections::{KeepAliveFrame, OfflineFrame, PayloadTransferFrame};
+use crate::location_nearby_connections::bandwidth_upgrade_negotiation_frame::{
+    upgrade_path_info, EventType, UpgradePathInfo,
+};
+use crate::location_nearby_connections::{
+    BandwidthUpgradeNegotiationFrame, KeepAliveFrame, OfflineFrame, PayloadTransferFrame,
+};
 use crate::securegcm::ukey2_alert::AlertType;
 use crate::securegcm::{
     ukey2_message, DeviceToDeviceMessage, GcmMetadata, Type, Ukey2Alert, Ukey2ClientFinished,
@@ -51,6 +56,27 @@ pub struct InboundRequest {
     pub state: InnerState,
     sender: Sender<ChannelMessage>,
     receiver: Receiver<ChannelMessage>,
+    // baton: the Wi-Fi upgrade. The phone's new connection arrives on `upgrade`; once we've
+    // said LAST_WRITE on the old one we write to `new_socket`, and read from it after SAFE_TO_CLOSE.
+    upgrade: Option<tokio::sync::oneshot::Receiver<TcpStream>>,
+    new_socket: Option<TcpStream>,
+    peer_last_write: bool,
+}
+
+/// baton: a BANDWIDTH_UPGRADE_NEGOTIATION frame.
+fn bwu_frame(event: EventType, path: Option<UpgradePathInfo>) -> OfflineFrame {
+    OfflineFrame {
+        version: Some(location_nearby_connections::offline_frame::Version::V1.into()),
+        v1: Some(location_nearby_connections::V1Frame {
+            r#type: Some(location_nearby_connections::v1_frame::FrameType::BandwidthUpgradeNegotiation.into()),
+            bandwidth_upgrade_negotiation: Some(BandwidthUpgradeNegotiationFrame {
+                event_type: Some(event.into()),
+                upgrade_path_info: path,
+                ..Default::default()
+            }),
+            ..Default::default()
+        }),
+    }
 }
 
 impl InboundRequest {
@@ -69,14 +95,24 @@ impl InboundRequest {
             },
             sender,
             receiver,
+            upgrade: None,
+            new_socket: None,
+            peer_last_write: false,
         }
     }
 
     pub async fn handle(&mut self) -> Result<(), anyhow::Error> {
         // Buffer for the 4-byte length
         let mut length_buf = [0u8; 4];
+        let upgrade = &mut self.upgrade;
 
         tokio::select! {
+            r = async { match upgrade { Some(rx) => rx.await, None => std::future::pending().await } } => {
+                self.upgrade = None;
+                if let Ok(socket) = r {
+                    self.upgrade_connected(socket).await?;
+                }
+            },
             i = self.receiver.recv() => {
                 match i {
                     Ok(channel_msg) => {
@@ -702,6 +738,41 @@ impl InboundRequest {
                 trace!("Sending keepalive");
                 self.send_keepalive(true).await?;
             }
+            location_nearby_connections::v1_frame::FrameType::BandwidthUpgradeNegotiation => {
+                let event = v1_frame.bandwidth_upgrade_negotiation.as_ref().map(|b| b.event_type());
+                info!("bandwidth upgrade: received {:?}", event);
+                match event {
+                    Some(EventType::LastWriteToPriorChannel) => {
+                        self.peer_last_write = true;
+                        if self.new_socket.is_some() {
+                            self.send_on_old_socket(&bwu_frame(EventType::SafeToClosePriorChannel, None)).await?;
+                        }
+                    }
+                    Some(EventType::SafeToClosePriorChannel) => {
+                        if let Some(new) = self.new_socket.take() {
+                            // Like Google's: an unencrypted goodbye on the old channel (it doesn't use
+                            // up a sequence number), give the phone a moment to read it, then switch.
+                            let disconnection = location_nearby_connections::OfflineFrame {
+                                version: Some(location_nearby_connections::offline_frame::Version::V1.into()),
+                                v1: Some(location_nearby_connections::V1Frame {
+                                    r#type: Some(location_nearby_connections::v1_frame::FrameType::Disconnection.into()),
+                                    disconnection: Some(Default::default()),
+                                    ..Default::default()
+                                }),
+                            };
+                            let _ = self.send_frame(disconnection.encode_to_vec()).await;
+                            let mut old = std::mem::replace(&mut self.socket, new);
+                            tokio::spawn(async move {
+                                let mut buf = [0u8; 256];
+                                let _ = tokio::time::timeout(Duration::from_secs(2), old.read(&mut buf)).await;
+                            });
+                            info!("bandwidth upgrade: done, now on Wi-Fi");
+                        }
+                    }
+                    Some(EventType::UpgradeFailure) => self.upgrade = None,
+                    _ => {}
+                }
+            }
             _ => {
                 error!("Unhandled offline frame encrypted: {:?}", offline);
             }
@@ -1034,7 +1105,90 @@ impl InboundRequest {
         )
         .await;
 
+        // baton: files are slow over Bluetooth, so offer the phone our Wi-Fi address.
+        if !self.state.transferred_files.is_empty() {
+            if let Err(e) = self.start_upgrade().await {
+                warn!("bandwidth upgrade: not offered: {}", e);
+            }
+        }
+
         Ok(())
+    }
+
+    /// baton: Nearby's WIFI_LAN bandwidth upgrade, as the side that offers it. We listen on a new
+    /// port and tell the phone our address; it connects and introduces itself (unencrypted), we
+    /// ack, then both say LAST_WRITE and SAFE_TO_CLOSE on the old channel and carry on, with the
+    /// same keys and sequence numbers, over the new one. If the phone can't reach us, it says
+    /// UPGRADE_FAILURE and everything stays on Bluetooth.
+    async fn start_upgrade(&mut self) -> Result<(), anyhow::Error> {
+        let probe = std::net::UdpSocket::bind("0.0.0.0:0")?;
+        probe.connect("8.8.8.8:80")?; // sends nothing: just picks the address of our default route
+        let std::net::IpAddr::V4(ip) = probe.local_addr()?.ip() else {
+            return Err(anyhow!("no IPv4 address"));
+        };
+        let listener = tokio::net::TcpListener::bind("0.0.0.0:0").await?;
+        let port = listener.local_addr()?.port();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.upgrade = Some(rx);
+        tokio::spawn(async move {
+            let accept = async {
+                let (mut socket, addr) = listener.accept().await?;
+                info!("bandwidth upgrade: connection from {}", addr);
+                let mut length = [0u8; 4];
+                stream_read_exact(&mut socket, &mut length).await?;
+                let length = u32::from_be_bytes(length) as usize;
+                if length > 4096 {
+                    return Err(anyhow!("introduction too long"));
+                }
+                let mut frame = vec![0u8; length];
+                stream_read_exact(&mut socket, &mut frame).await?;
+                let event = OfflineFrame::decode(&*frame)?
+                    .v1
+                    .and_then(|v1| v1.bandwidth_upgrade_negotiation)
+                    .map(|b| b.event_type());
+                if event != Some(EventType::ClientIntroduction) {
+                    return Err(anyhow!("expected a client introduction, got {:?}", event));
+                }
+                let ack = bwu_frame(EventType::ClientIntroductionAck, None).encode_to_vec();
+                socket.write_all(&[&(ack.len() as u32).to_be_bytes()[..], &ack].concat()).await?;
+                Ok(socket)
+            };
+            match tokio::time::timeout(Duration::from_secs(20), accept).await {
+                Ok(Ok(socket)) => drop(tx.send(socket)),
+                Ok(Err(e)) => warn!("bandwidth upgrade: {}", e),
+                Err(_) => warn!("bandwidth upgrade: the phone didn't connect"),
+            }
+        });
+        info!("bandwidth upgrade: offering {}:{}", ip, port);
+        let path = UpgradePathInfo {
+            medium: Some(upgrade_path_info::Medium::WifiLan.into()),
+            wifi_lan_socket: Some(upgrade_path_info::WifiLanSocket {
+                ip_address: Some(ip.octets().to_vec()),
+                wifi_port: Some(port as i32),
+            }),
+            supports_client_introduction_ack: Some(true),
+            ..Default::default()
+        };
+        self.encrypt_and_send(&bwu_frame(EventType::UpgradePathAvailable, Some(path))).await
+    }
+
+    /// baton: the phone is connected over Wi-Fi: our last write on the old channel, then write on the new one.
+    async fn upgrade_connected(&mut self, socket: TcpStream) -> Result<(), anyhow::Error> {
+        self.encrypt_and_send(&bwu_frame(EventType::LastWriteToPriorChannel, None)).await?;
+        info!("bandwidth upgrade: sent LAST_WRITE_TO_PRIOR_CHANNEL");
+        self.new_socket = Some(socket);
+        if self.peer_last_write {
+            self.send_on_old_socket(&bwu_frame(EventType::SafeToClosePriorChannel, None)).await?;
+        }
+        Ok(())
+    }
+
+    async fn send_on_old_socket(&mut self, frame: &OfflineFrame) -> Result<(), anyhow::Error> {
+        info!("bandwidth upgrade: sending {:?} on the old channel", frame.v1.as_ref().and_then(|v| v.bandwidth_upgrade_negotiation.as_ref()).map(|b| b.event_type()));
+        let new = self.new_socket.take();
+        let r = self.encrypt_and_send(frame).await;
+        self.new_socket = new;
+        r
     }
 
     async fn reject_transfer(
@@ -1295,8 +1449,13 @@ impl InboundRequest {
         prefixed_length.extend_from_slice(&length_bytes);
         prefixed_length.extend_from_slice(&data);
 
-        self.socket.write_all(&prefixed_length).await?;
-        self.socket.flush().await?;
+        // baton: during a Wi-Fi upgrade, writes go to the new socket once we've switched
+        let socket = match &mut self.new_socket {
+            Some(socket) => socket,
+            None => &mut self.socket,
+        };
+        socket.write_all(&prefixed_length).await?;
+        socket.flush().await?;
 
         Ok(())
     }
