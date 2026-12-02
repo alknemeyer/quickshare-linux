@@ -7,17 +7,29 @@ version = "0.1.0"
 
 
 [dependencies]
-rust = ">=1.85"
-pkg-config = "*"
-dbus = "*"
-libprotobuf = "*"
+rust = ">=1.89"
+pkg-config = ">=0.29,<0.30"
+dbus = ">=1.12,<2"
+libprotobuf = ">=3.21"
 
 
 [tasks]
 quickshare-linux = "cargo run --release -q --"
 
-# Build, then put quickshare-linux in ~/.local/bin and in the app launcher.
-install = "cargo build --release && install -Dm755 target/release/quickshare-linux ~/.local/bin/quickshare-linux && sed \"s|^Exec=.*|Exec=$HOME/.local/bin/quickshare-linux|\" quickshare-linux.desktop > ~/.local/share/applications/quickshare-linux.desktop"
+build = "cargo build --release"
 
-# Take quickshare-linux out of ~/.local/bin and the launcher (received files and texts stay in ~/.local/share/quickshare-linux).
-uninstall = "rm -f ~/.local/bin/quickshare-linux ~/.local/share/applications/quickshare-linux.desktop"
+[tasks.install]
+cmd = """\
+  install -Dm755 target/release/quickshare-linux ~/.local/bin/quickshare-linux \
+  && sed "s|^Exec=.*|Exec=$HOME/.local/bin/quickshare-linux|" quickshare-linux.desktop \
+     > ~/.local/share/applications/quickshare-linux.desktop"""
+depends-on = ["build"]
+description = "Put quickshare-linux in ~/.local/bin and in the app launcher"
+
+[tasks.uninstall]
+cmd = "rm -f ~/.local/bin/quickshare-linux ~/.local/share/applications/quickshare-linux.desktop"
+description = "Delete quickshare-linux from ~/.local/bin and the launcher"
+
+[tasks.delete-local-files]
+cmd = "rm -rf ~/.local/share/quickshare-linux"
+description = "Delete received files and texts"

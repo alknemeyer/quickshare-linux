@@ -16,3 +16,6 @@ rquickshare's `core_lib` (GPL-3.0, https://github.com/Martichou/rquickshare, com
   its CLIENT_INTRODUCTION there, and run the LAST_WRITE / SAFE_TO_CLOSE handover before
   carrying on over Wi-Fi with the same keys and sequence numbers. If the phone can't reach us,
   it sends UPGRADE_FAILURE and the transfer stays on Bluetooth.
+- `src/hdl/inbound.rs`, `src/hdl/outbound.rs`: no more `GenericArray::as_slice` (deprecated
+  in generic-array 0.14.9). The HMAC checks use `Mac::verify_slice`, which also compares in
+  constant time; the commitment check slices with `[..]`.

@@ -419,12 +419,7 @@ impl OutboundRequest {
     ) -> Result<(), anyhow::Error> {
         let mut hmac = HmacSha256::new_from_slice(self.state.recv_hmac_key.as_ref().unwrap())?;
         hmac.update(&smsg.header_and_body);
-        if !hmac
-            .finalize()
-            .into_bytes()
-            .as_slice()
-            .eq(smsg.signature.as_slice())
-        {
+        if hmac.verify_slice(&smsg.signature).is_err() {
             return Err(anyhow!("hmac!=signature"));
         }
 
