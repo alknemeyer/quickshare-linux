@@ -1,5 +1,5 @@
 [package]
-name = "baton"
+name = "quickshare-linux"
 version = "0.1.0"
 edition = "2024"
 license = "GPL-3.0"
@@ -19,6 +19,6 @@ wl-clipboard-rs = "0.9"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 
 
-# rquickshare's core library, vendored to patch it: see vendor/rqs_lib/BATON.md.
+# rquickshare's core library, vendored to patch it: see vendor/rqs_lib/PATCHES.md.
 [patch."https://github.com/Martichou/rquickshare"]
 rqs_lib = { path = "vendor/rqs_lib" }

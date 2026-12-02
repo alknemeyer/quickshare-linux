@@ -1,8 +1,8 @@
-# Baton
+# quickshare-linux
 
 A Linux tray app which adds enough Google Quick Share support to receive text, images and Wi-Fi details from your phone.
 
-This program makes use of a slightly modified version of Martichou's [rquickshare](https://github.com/Martichou/rquickshare). See [BATON.md](vendor/rqs_lib/BATON.md) for a list of the local changes made there.
+This program makes use of a slightly modified version of Martichou's [rquickshare](https://github.com/Martichou/rquickshare). See [PATCHES.md](vendor/rqs_lib/PATCHES.md) for a list of the local changes made there.
 
 
 ## Usage
@@ -11,7 +11,7 @@ If you use [Pixi](https://pixi.prefix.dev/latest/):
 
 ```
 # Run it once, to test.
-pixi run baton
+pixi run quickshare-linux
 
 # Get the binary to ~/.local/bin/ and add an app launcher.
 pixi run install
@@ -32,13 +32,13 @@ Requirements:
 
 ## More details
 
-Baton accepts transfers without asking. The first phone to connect to your laptop is remembered: its MAC address is saved to `~/.local/share/baton/phone.json`, and from then on your laptop will only accept connections from that phone. Clear it by deleting the file, or clicking the "Only receiving from ..." entry in the tray menu.
+quickshare-linux accepts transfers without asking. The first phone to connect to your laptop is remembered: its MAC address is saved to `~/.local/share/quickshare-linux/phone.json`, and from then on your laptop will only accept connections from that phone. Clear it by deleting the file, or clicking the "Only receiving from ..." entry in the tray menu.
 
-Received files and the last 10 texts and Wi-Fi details are stored in `~/.local/share/baton/`.
+Received files and the last 10 texts and Wi-Fi details are stored in `~/.local/share/quickshare-linux/`.
 
 Photos and files switch to Wi-Fi when the phone and laptop are on the same network, and the network lets devices talk to each other. Otherwise they stay on (slow) Bluetooth.
 
-While baton runs, your laptop is discoverable, and other devices see an encoded string as its Bluetooth name.
+While quickshare-linux runs, your laptop is discoverable, and other devices see an encoded string as its Bluetooth name.
 
 If debugging, the `RUST_LOG=warn,rqs_lib=info` log settings have been useful.
 

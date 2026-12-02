@@ -1,5 +1,5 @@
 rquickshare's `core_lib` (GPL-3.0, https://github.com/Martichou/rquickshare, commit
-378d8ae969941bee4bf60ad34ac9cf8bb7005eb7), with these changes for baton:
+378d8ae969941bee4bf60ad34ac9cf8bb7005eb7), with these changes for quickshare-linux:
 
 - `src/hdl/inbound.rs`, `process_introduction`: frames other than the introduction that
   arrive before it are skipped, as Google's own receiver does, instead of failing the

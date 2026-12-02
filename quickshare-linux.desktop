@@ -1,8 +1,8 @@
 [Desktop Entry]
 Type=Application
-Name=baton
+Name=quickshare-linux
 Comment=Receive texts, images and Wi-Fi details from your phone over Bluetooth
-Exec=baton
+Exec=quickshare-linux
 Icon=smartphone-symbolic
 Terminal=false
 Categories=Utility;Network;

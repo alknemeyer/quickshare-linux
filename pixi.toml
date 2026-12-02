@@ -1,7 +1,7 @@
 [workspace]
 authors = ["Alexander Knemeyer"]
 channels = ["conda-forge"]
-name = "baton"
+name = "quickshare-linux"
 platforms = ["linux-64"]
 version = "0.1.0"
 
@@ -14,10 +14,10 @@ libprotobuf = "*"
 
 
 [tasks]
-baton = "cargo run --release -q --"
+quickshare-linux = "cargo run --release -q --"
 
-# Build, then put baton in ~/.local/bin and in the app launcher.
-install = "cargo build --release && install -Dm755 target/release/baton ~/.local/bin/baton && sed \"s|^Exec=.*|Exec=$HOME/.local/bin/baton|\" baton.desktop > ~/.local/share/applications/baton.desktop"
+# Build, then put quickshare-linux in ~/.local/bin and in the app launcher.
+install = "cargo build --release && install -Dm755 target/release/quickshare-linux ~/.local/bin/quickshare-linux && sed \"s|^Exec=.*|Exec=$HOME/.local/bin/quickshare-linux|\" quickshare-linux.desktop > ~/.local/share/applications/quickshare-linux.desktop"
 
-# Take baton out of ~/.local/bin and the launcher (received files and texts stay in ~/.local/share/baton).
-uninstall = "rm -f ~/.local/bin/baton ~/.local/share/applications/baton.desktop"
+# Take quickshare-linux out of ~/.local/bin and the launcher (received files and texts stay in ~/.local/share/quickshare-linux).
+uninstall = "rm -f ~/.local/bin/quickshare-linux ~/.local/share/applications/quickshare-linux.desktop"

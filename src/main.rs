@@ -1,4 +1,4 @@
-//! baton: a Quick Share receiver over Bluetooth Classic. rquickshare's library
+//! quickshare-linux: a Quick Share receiver over Bluetooth Classic. rquickshare's library
 //! speaks the protocol on a local TCP port; we make the laptop discoverable
 //! the way Nearby Connections expects and pipe each RFCOMM connection to it.
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
@@ -15,7 +15,7 @@ const SERVICE_HASH: [u8; 3] = [0xfc, 0x9f, 0x5e];
 const TABLET: u8 = 2; // Android offers Wi-Fi details only to phones and tablets
 
 fn data_dir() -> PathBuf {
-    PathBuf::from(std::env::var("HOME").unwrap()).join(".local/share/baton")
+    PathBuf::from(std::env::var("HOME").unwrap()).join(".local/share/quickshare-linux")
 }
 
 /// What Quick Share shows: device type, 16 opaque bytes, then the name.
@@ -90,10 +90,10 @@ struct Tray {
 
 impl ksni::Tray for Tray {
     fn id(&self) -> String {
-        "baton".into()
+        "quickshare-linux".into()
     }
     fn title(&self) -> String {
-        "baton".into()
+        "quickshare-linux".into()
     }
     fn icon_name(&self) -> String {
         "smartphone-symbolic".into()
@@ -175,7 +175,7 @@ fn copy(text: &str) {
 
 /// A desktop notification (icon can be a path, to show a picture).
 fn notify(icon: &str, summary: &str, body: &str) {
-    let _ = std::process::Command::new("notify-send").args(["-a", "baton", "-t", "3000", "-i", icon, summary, body]).spawn();
+    let _ = std::process::Command::new("notify-send").args(["-a", "quickshare-linux", "-t", "3000", "-i", icon, summary, body]).spawn();
 }
 
 /// Accept everything, and keep the last 10 texts (and Wi-Fi details) in texts.json.
@@ -290,7 +290,7 @@ async fn serve(session: &bluer::Session, adapter: &bluer::Adapter, alias: &str, 
     use ksni::TrayMethods;
     let (quit, mut quit_requested) = tokio::sync::mpsc::unbounded_channel();
     let tray = Tray { texts: load_texts(), phone: phone.clone(), quit }.spawn().await?;
-    println!("visible as {alias}; files go to ~/.local/share/baton, Ctrl+C or the tray's Quit to stop");
+    println!("visible as {alias}; files go to ~/.local/share/quickshare-linux, Ctrl+C or the tray's Quit to stop");
 
     let accept = async {
         while let Some(req) = requests.next().await {

@@ -56,14 +56,14 @@ pub struct InboundRequest {
     pub state: InnerState,
     sender: Sender<ChannelMessage>,
     receiver: Receiver<ChannelMessage>,
-    // baton: the Wi-Fi upgrade. The phone's new connection arrives on `upgrade`; once we've
+    // quickshare-linux: the Wi-Fi upgrade. The phone's new connection arrives on `upgrade`; once we've
     // said LAST_WRITE on the old one we write to `new_socket`, and read from it after SAFE_TO_CLOSE.
     upgrade: Option<tokio::sync::oneshot::Receiver<TcpStream>>,
     new_socket: Option<TcpStream>,
     peer_last_write: bool,
 }
 
-/// baton: a BANDWIDTH_UPGRADE_NEGOTIATION frame.
+/// quickshare-linux: a BANDWIDTH_UPGRADE_NEGOTIATION frame.
 fn bwu_frame(event: EventType, path: Option<UpgradePathInfo>) -> OfflineFrame {
     OfflineFrame {
         version: Some(location_nearby_connections::offline_frame::Version::V1.into()),
@@ -162,7 +162,7 @@ impl InboundRequest {
                     }
                 }
             },
-            // baton: wait for data without consuming it (cancel-safe), then read the length
+            // quickshare-linux: wait for data without consuming it (cancel-safe), then read the length
             // outside select!, so a channel message can't cancel a half-done read.
             r = self.socket.readable() => {
                 r?;
@@ -880,7 +880,7 @@ impl InboundRequest {
         &mut self,
         v1_frame: &sharing_nearby::V1Frame,
     ) -> Result<(), anyhow::Error> {
-        // baton: like Google's receiver, discard other frames until the introduction arrives.
+        // quickshare-linux: like Google's receiver, discard other frames until the introduction arrives.
         let Some(introduction) = v1_frame.introduction.as_ref() else {
             info!("process_introduction: skipping {:?} frame", v1_frame.r#type());
             return Ok(());
@@ -1105,7 +1105,7 @@ impl InboundRequest {
         )
         .await;
 
-        // baton: files are slow over Bluetooth, so offer the phone our Wi-Fi address.
+        // quickshare-linux: files are slow over Bluetooth, so offer the phone our Wi-Fi address.
         if !self.state.transferred_files.is_empty() {
             if let Err(e) = self.start_upgrade().await {
                 warn!("bandwidth upgrade: not offered: {}", e);
@@ -1115,7 +1115,7 @@ impl InboundRequest {
         Ok(())
     }
 
-    /// baton: Nearby's WIFI_LAN bandwidth upgrade, as the side that offers it. We listen on a new
+    /// quickshare-linux: Nearby's WIFI_LAN bandwidth upgrade, as the side that offers it. We listen on a new
     /// port and tell the phone our address; it connects and introduces itself (unencrypted), we
     /// ack, then both say LAST_WRITE and SAFE_TO_CLOSE on the old channel and carry on, with the
     /// same keys and sequence numbers, over the new one. If the phone can't reach us, it says
@@ -1172,7 +1172,7 @@ impl InboundRequest {
         self.encrypt_and_send(&bwu_frame(EventType::UpgradePathAvailable, Some(path))).await
     }
 
-    /// baton: the phone is connected over Wi-Fi: our last write on the old channel, then write on the new one.
+    /// quickshare-linux: the phone is connected over Wi-Fi: our last write on the old channel, then write on the new one.
     async fn upgrade_connected(&mut self, socket: TcpStream) -> Result<(), anyhow::Error> {
         self.encrypt_and_send(&bwu_frame(EventType::LastWriteToPriorChannel, None)).await?;
         info!("bandwidth upgrade: sent LAST_WRITE_TO_PRIOR_CHANNEL");
@@ -1449,7 +1449,7 @@ impl InboundRequest {
         prefixed_length.extend_from_slice(&length_bytes);
         prefixed_length.extend_from_slice(&data);
 
-        // baton: during a Wi-Fi upgrade, writes go to the new socket once we've switched
+        // quickshare-linux: during a Wi-Fi upgrade, writes go to the new socket once we've switched
         let socket = match &mut self.new_socket {
             Some(socket) => socket,
             None => &mut self.socket,
