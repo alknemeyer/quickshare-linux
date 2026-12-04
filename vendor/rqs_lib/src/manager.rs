@@ -94,6 +94,8 @@ impl TcpServer {
                                         },
                                     }
                                 }
+                                // quickshare-linux: a dropped or cancelled transfer leaves no truncated files.
+                                ir.remove_partial_files();
                             });
                         },
                         Err(err) => {

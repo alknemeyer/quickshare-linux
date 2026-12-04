@@ -69,6 +69,7 @@ impl RemoteDeviceInfo {
     }
 }
 
+#[allow(dead_code)]
 pub fn gen_mdns_name(endpoint_id: [u8; 4]) -> String {
     let mut name_b = Vec::new();
 
@@ -86,6 +87,7 @@ pub fn gen_mdns_name(endpoint_id: [u8; 4]) -> String {
     URL_SAFE_NO_PAD.encode(&name_b)
 }
 
+#[allow(dead_code)]
 pub fn gen_mdns_endpoint_info(device_type: u8, device_name: &str) -> String {
     let mut record = Vec::new();
 

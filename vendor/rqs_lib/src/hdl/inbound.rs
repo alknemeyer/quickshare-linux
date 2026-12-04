@@ -61,6 +61,8 @@ pub struct InboundRequest {
     upgrade: Option<tokio::sync::oneshot::Receiver<TcpStream>>,
     new_socket: Option<TcpStream>,
     peer_last_write: bool,
+    // quickshare-linux: when the first file chunk arrived, for the speed log line.
+    transfer_start: Option<std::time::Instant>,
 }
 
 /// quickshare-linux: a BANDWIDTH_UPGRADE_NEGOTIATION frame.
@@ -98,6 +100,7 @@ impl InboundRequest {
             upgrade: None,
             new_socket: None,
             peer_last_write: false,
+            transfer_start: None,
         }
     }
 
@@ -166,7 +169,16 @@ impl InboundRequest {
             // outside select!, so a channel message can't cancel a half-done read.
             r = self.socket.readable() => {
                 r?;
-                stream_read_exact(&mut self.socket, &mut length_buf).await?;
+                // readable() can fire with no data waiting: tokio only clears it when a read would
+                // block, and reading exact-sized frames never gets there. Blocking here then would
+                // starve the upgrade branch once the phone goes quiet on the old channel.
+                let n = match self.socket.try_read(&mut length_buf) {
+                    Ok(0) => return Err(anyhow!("early eof")),
+                    Ok(n) => n,
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => return Ok(()),
+                    Err(e) => return Err(e.into()),
+                };
+                stream_read_exact(&mut self.socket, &mut length_buf[n..]).await?;
 
                 self._handle(length_buf).await?
             }
@@ -686,6 +698,7 @@ impl InboundRequest {
                         }
 
                         if !chunk.body().is_empty() {
+                            self.transfer_start.get_or_insert_with(std::time::Instant::now);
                             file_internal
                                 .file
                                 .as_ref()
@@ -706,6 +719,16 @@ impl InboundRequest {
                             self.state.transferred_files.remove(&payload_id);
                             if self.state.transferred_files.is_empty() {
                                 info!("Transfer finished");
+                                if let (Some(start), Some(tmd)) = (self.transfer_start, &self.state.transfer_metadata) {
+                                    let secs = start.elapsed().as_secs_f64().max(0.001);
+                                    info!(
+                                        "{:.1} MB in {:.0}s: {:.0} KB/s, over {}",
+                                        tmd.ack_bytes as f64 / 1e6,
+                                        secs,
+                                        tmd.ack_bytes as f64 / 1e3 / secs,
+                                        if self.socket.peer_addr().map(|a| a.ip().is_loopback()).unwrap_or(true) { "Bluetooth" } else { "Wi-Fi" },
+                                    );
+                                }
                                 self.update_state(
                                     |e| {
                                         e.state = State::Finished;
@@ -898,8 +921,10 @@ impl InboundRequest {
             for file in &introduction.file_metadata {
                 info!("File name: {}", file.name());
 
+                // quickshare-linux: the name comes from the phone, so keep only its last part.
+                let name = std::path::Path::new(file.name()).file_name().map_or("file".into(), |n| n.to_string_lossy());
                 let mut dest = get_download_dir();
-                dest.push(file.name());
+                dest.push(name.as_ref());
 
                 info!("Destination: {:?}", dest);
                 if dest.exists() {
@@ -907,7 +932,7 @@ impl InboundRequest {
                     dest.pop();
 
                     loop {
-                        dest.push(format!("{}_{}", counter, file.name()));
+                        dest.push(format!("{}_{}", counter, name));
                         if !dest.exists() {
                             break;
                         }
@@ -918,6 +943,8 @@ impl InboundRequest {
                     info!("New destination: {:?}", dest);
                 }
 
+                // quickshare-linux: report the name the file is saved under.
+                files_name.push(dest.file_name().unwrap_or_default().to_string_lossy().into_owned());
                 let info = InternalFileInfo {
                     payload_id: file.payload_id(),
                     file_url: dest,
@@ -927,7 +954,6 @@ impl InboundRequest {
                 };
                 total_bytes += info.total_size as u64;
                 self.state.transferred_files.insert(file.payload_id(), info);
-                files_name.push(file.name().to_owned());
             }
 
             let metadata = TransferMetadata {
@@ -1068,6 +1094,22 @@ impl InboundRequest {
         }
     }
 
+    /// quickshare-linux: delete files this transfer created but didn't finish. A finished file
+    /// leaves `transferred_files` on its last (empty) chunk, so whatever is left there with an open
+    /// file is truncated. That includes a file whose data all arrived but whose last chunk didn't:
+    /// the transfer still failed, and keeping the file would save the retry as `1_<name>`.
+    pub fn remove_partial_files(&mut self) {
+        for (_, mfi) in self.state.transferred_files.drain() {
+            if mfi.file.is_some() {
+                drop(mfi.file);
+                match std::fs::remove_file(&mfi.file_url) {
+                    Ok(()) => info!("Removed partial file: {:?}", mfi.file_url),
+                    Err(e) => warn!("Couldn't remove partial file {:?}: {}", mfi.file_url, e),
+                }
+            }
+        }
+    }
+
     async fn accept_transfer(&mut self) -> Result<(), anyhow::Error> {
         let ids: Vec<i64> = self.state.transferred_files.keys().cloned().collect();
 
@@ -1151,7 +1193,9 @@ impl InboundRequest {
             match tokio::time::timeout(Duration::from_secs(20), accept).await {
                 Ok(Ok(socket)) => drop(tx.send(socket)),
                 Ok(Err(e)) => warn!("bandwidth upgrade: {}", e),
-                Err(_) => warn!("bandwidth upgrade: the phone didn't connect"),
+                // A closed channel means we're no longer waiting for the phone (UPGRADE_FAILURE, or the transfer ended).
+                Err(_) if !tx.is_closed() => warn!("bandwidth upgrade: the phone didn't connect"),
+                Err(_) => {}
             }
         });
         info!("bandwidth upgrade: offering {}:{}", ip, port);

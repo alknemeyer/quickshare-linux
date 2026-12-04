@@ -235,7 +235,6 @@ async fn main() -> anyhow::Result<()> {
 
     let session = bluer::Session::new().await?;
     let adapter = session.default_adapter().await?;
-    adapter.set_powered(true).await?;
     let (alias, discoverable) = (adapter.alias().await?, adapter.is_discoverable().await?);
     let result = serve(&session, &adapter, &alias, &rqs).await;
     adapter.set_alias(alias).await?;
@@ -245,9 +244,69 @@ async fn main() -> anyhow::Result<()> {
 
 /// Be discoverable and accept connections until Quit or Ctrl+C.
 async fn serve(session: &bluer::Session, adapter: &bluer::Adapter, alias: &str, rqs: &RQS) -> anyhow::Result<()> {
-    let id: [u8; 4] = std::array::from_fn(|_| b"ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"[rand::random_range(0..36)]);
+    let phone = load_phone();
+    let mut bluez_starts = BluezStarts::new().await?;
     let info = endpoint_info(alias);
-    adapter.set_alias(bluetooth_name(&id, &info)).await?;
+    let id: [u8; 4] = std::array::from_fn(|_| b"ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"[rand::random_range(0..36)]);
+    use ksni::TrayMethods;
+    let (quit, mut quit_requested) = tokio::sync::mpsc::unbounded_channel();
+    let tray = Tray { texts: load_texts(), phone: phone.clone(), quit }.spawn().await?;
+    println!("visible as {alias}; files go to ~/.local/share/quickshare-linux, Ctrl+C or the tray's Quit to stop");
+
+    // bluetoothd forgets our profile, agent and advertisement when it restarts (on a BlueZ
+    // update, say), so register them again whenever it starts.
+    let bluetooth = async {
+        loop {
+            tokio::select! {
+                Err(e) = listen(session, adapter, &id, &info, &phone, &tray) => {
+                    eprintln!("bluetooth: {e}; trying again in 5s");
+                    tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+                }
+                Some(()) = bluez_starts.next() => println!("bluetoothd restarted; registering with it again"),
+            }
+        }
+    };
+    tokio::select! {
+        _ = bluetooth => {}
+        _ = handle_transfers(rqs, &tray) => {}
+        _ = tokio::signal::ctrl_c() => {}
+        _ = quit_requested.recv() => {}
+    }
+    Ok(())
+}
+
+/// Tells when bluetoothd starts, from it taking the org.bluez name on the system bus. bluer's
+/// AdapterAdded event would be simpler, but it doesn't come after `systemctl restart bluetooth`.
+struct BluezStarts {
+    // The watch lasts as long as the connection and the match rule do.
+    _conn: std::sync::Arc<dbus::nonblock::SyncConnection>,
+    _rule: dbus::nonblock::MsgMatch,
+    owner_changes: futures::channel::mpsc::UnboundedReceiver<(dbus::Message, (String, String, String))>,
+}
+
+impl BluezStarts {
+    async fn new() -> anyhow::Result<Self> {
+        let (resource, conn) = dbus_tokio::connection::new_system_sync()?;
+        tokio::spawn(async move { eprintln!("D-Bus connection lost: {}", resource.await) });
+        let rule = dbus::message::MatchRule::new_signal("org.freedesktop.DBus", "NameOwnerChanged").with_sender("org.freedesktop.DBus");
+        let (rule, owner_changes) = conn.add_match(rule).await?.stream();
+        Ok(Self { _conn: conn, _rule: rule, owner_changes })
+    }
+
+    async fn next(&mut self) -> Option<()> {
+        while let Some((_, (name, _old, new))) = self.owner_changes.next().await {
+            if name == "org.bluez" && !new.is_empty() {
+                return Some(());
+            }
+        }
+        None
+    }
+}
+
+/// Register with bluetoothd and pass each RFCOMM connection to rquickshare. Returns only on error.
+async fn listen(session: &bluer::Session, adapter: &bluer::Adapter, id: &[u8; 4], info: &[u8], phone: &Phone, tray: &ksni::Handle<Tray>) -> anyhow::Result<()> {
+    adapter.set_powered(true).await?;
+    adapter.set_alias(bluetooth_name(id, info)).await?;
     adapter.set_discoverable_timeout(0).await?;
     adapter.set_discoverable(true).await?;
     let profile = bluer::rfcomm::Profile {
@@ -261,7 +320,6 @@ async fn serve(session: &bluer::Session, adapter: &bluer::Adapter, alias: &str, 
     };
     let mut requests = session.register_profile(profile).await?;
     // The phone asks for a temporary "just works" pairing first: say yes to it (only) while we're running.
-    let phone = load_phone();
     let only_phone = |phone: Phone| {
         move |device: bluer::Address| {
             let ok = allowed(&phone, device);
@@ -280,48 +338,37 @@ async fn serve(session: &bluer::Session, adapter: &bluer::Adapter, alias: &str, 
         .await?;
     // BLE advertisement (extended, as it's ~60 bytes) with our MAC, so Android connects over RFCOMM.
     let fef3 = bluer::Uuid::from_u128(0x0000fef3_0000_1000_8000_00805f9b34fb);
-    let adv = ble_advertisement(&id, &info, adapter.address().await?.0);
+    let adv = ble_advertisement(id, info, adapter.address().await?.0);
     let _ble = adapter
         .advertise(bluer::adv::Advertisement {
             service_data: [(fef3, adv)].into(),
             ..Default::default()
         })
         .await?;
-    use ksni::TrayMethods;
-    let (quit, mut quit_requested) = tokio::sync::mpsc::unbounded_channel();
-    let tray = Tray { texts: load_texts(), phone: phone.clone(), quit }.spawn().await?;
-    println!("visible as {alias}; files go to ~/.local/share/quickshare-linux, Ctrl+C or the tray's Quit to stop");
+    println!("registered with bluetoothd");
 
-    let accept = async {
-        while let Some(req) = requests.next().await {
-            println!("bluetooth connection from {}", req.device());
-            let device = req.device();
-            if !allowed(&phone, device) {
-                req.reject(bluer::rfcomm::ReqError::Rejected);
-                continue;
-            }
-            if phone.lock().unwrap().is_none() {
-                let name = match adapter.device(device) {
-                    Ok(d) => d.alias().await.unwrap_or_else(|_| device.to_string()),
-                    Err(_) => device.to_string(),
-                };
-                let _ = std::fs::write(data_dir().join("phone.json"), serde_json::to_vec(&(device.to_string(), &name)).unwrap());
-                notify("smartphone-symbolic", &format!("Only receiving from {name} from now on"), "Forget it from the tray to use another phone");
-                *phone.lock().unwrap() = Some((device, name));
-                tray.update(|_| {}).await;
-            }
-            let Ok(mut bt) = req.accept() else { continue };
-            tokio::spawn(async move {
-                let mut tcp = tokio::net::TcpStream::connect(("127.0.0.1", PORT)).await?;
-                tokio::io::copy_bidirectional(&mut bt, &mut tcp).await
-            });
+    while let Some(req) = requests.next().await {
+        println!("bluetooth connection from {}", req.device());
+        let device = req.device();
+        if !allowed(phone, device) {
+            req.reject(bluer::rfcomm::ReqError::Rejected);
+            continue;
         }
-    };
-    tokio::select! {
-        _ = accept => {}
-        _ = handle_transfers(rqs, &tray) => {}
-        _ = tokio::signal::ctrl_c() => {}
-        _ = quit_requested.recv() => {}
+        if phone.lock().unwrap().is_none() {
+            let name = match adapter.device(device) {
+                Ok(d) => d.alias().await.unwrap_or_else(|_| device.to_string()),
+                Err(_) => device.to_string(),
+            };
+            let _ = std::fs::write(data_dir().join("phone.json"), serde_json::to_vec(&(device.to_string(), &name)).unwrap());
+            notify("smartphone-symbolic", &format!("Only receiving from {name} from now on"), "Forget it from the tray to use another phone");
+            *phone.lock().unwrap() = Some((device, name));
+            tray.update(|_| {}).await;
+        }
+        let Ok(mut bt) = req.accept() else { continue };
+        tokio::spawn(async move {
+            let mut tcp = tokio::net::TcpStream::connect(("127.0.0.1", PORT)).await?;
+            tokio::io::copy_bidirectional(&mut bt, &mut tcp).await
+        });
     }
-    Ok(())
+    anyhow::bail!("bluetoothd stopped sending connections")
 }

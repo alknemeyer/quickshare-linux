@@ -8,6 +8,8 @@ license = "GPL-3.0"
 anyhow = "1"
 base64 = "0.22"
 bluer = { version = "0.17", features = ["bluetoothd", "rfcomm"] }
+dbus = "0.9"
+dbus-tokio = "0.7"
 futures = "0.3"
 ksni = "0.3"
 rand = "0.9"

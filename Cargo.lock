@@ -1407,6 +1407,8 @@ dependencies = [
  "anyhow",
  "base64",
  "bluer",
+ "dbus",
+ "dbus-tokio",
  "futures",
  "ksni",
  "rand",

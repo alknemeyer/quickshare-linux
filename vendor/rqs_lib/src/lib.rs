@@ -19,7 +19,6 @@ use tokio_util::task::TaskTracker;
 
 #[cfg(feature = "experimental")]
 use crate::hdl::BleListener;
-use crate::hdl::MDnsServer;
 use crate::manager::TcpServer;
 
 pub mod channel;
@@ -60,7 +59,6 @@ pub struct RQS {
 
     // Used to trigger a change in the mDNS visibility (and later on, BLE)
     pub visibility_sender: Arc<Mutex<watch::Sender<Visibility>>>,
-    visibility_receiver: watch::Receiver<Visibility>,
 
     // Only used to send the info "a nearby device is sharing"
     ble_sender: broadcast::Sender<()>,
@@ -89,7 +87,7 @@ impl RQS {
         let (ble_sender, _) = broadcast::channel(5);
 
         // Define default visibility as per the args inside the new()
-        let (visibility_sender, visibility_receiver) = watch::channel(Visibility::Invisible);
+        let (visibility_sender, _) = watch::channel(Visibility::Invisible);
         let _ = visibility_sender.send(visibility);
 
         Self {
@@ -97,7 +95,6 @@ impl RQS {
             ctoken: None,
             discovery_ctk: None,
             visibility_sender: Arc::new(Mutex::new(visibility_sender)),
-            visibility_receiver,
             ble_sender,
             port_number,
             message_sender,
@@ -118,7 +115,8 @@ impl RQS {
             .map(u8::from)
             .collect();
         let tcp_listener =
-            TcpListener::bind(format!("0.0.0.0:{}", self.port_number.unwrap_or(0))).await?;
+            // quickshare-linux: localhost only, see PATCHES.md
+            TcpListener::bind(format!("127.0.0.1:{}", self.port_number.unwrap_or(0))).await?;
         let binded_addr = tcp_listener.local_addr()?;
         info!("TcpListener on: {}", binded_addr);
 
@@ -143,16 +141,8 @@ impl RQS {
             }
         }
 
-        // Start MDnsServer in own "task"
-        let mut mdns = MDnsServer::new(
-            endpoint_id[..4].try_into()?,
-            binded_addr.port(),
-            self.ble_sender.subscribe(),
-            self.visibility_sender.clone(),
-            self.visibility_receiver.clone(),
-        )?;
-        let ctk = ctoken.clone();
-        tracker.spawn(async move { mdns.run(ctk).await });
+        // quickshare-linux: no MDnsServer. The listener only takes connections from our own
+        // Bluetooth proxy, so there is no port to announce on the network.
 
         tracker.close();
 

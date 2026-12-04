@@ -1,3 +1,6 @@
+// quickshare-linux: MDnsServer is no longer started (see PATCHES.md); Visibility is still used.
+#![allow(dead_code)]
+
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
